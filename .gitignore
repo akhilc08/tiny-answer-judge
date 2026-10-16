@@ -1,0 +1,8 @@
+.venv/
+data/
+adapters/
+runs/
+*.log
+*.safetensors
+__pycache__/
+.env
