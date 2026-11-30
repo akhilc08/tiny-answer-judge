@@ -1,0 +1,97 @@
+# 2609.28765 GRPO recipe for Qwen3.5-0.8B with Wikipedia search on MuSiQue, on top of NeMo-RL's GRPO defaults.
+# Only the reward (env.search.cfg.reward / judge_url) changes between runs.
+defaults: /opt/nemo-rl/examples/configs/grpo_math_1B.yaml
+
+search_data:
+  train: /data/qa/musique/train.jsonl
+
+grpo:
+  num_prompts_per_step: 64
+  num_generations_per_prompt: 5
+  max_rollout_turns: 10
+  max_num_epochs: 1
+  max_num_steps: 312
+  normalize_rewards: true          # group mean/std baseline
+  use_leave_one_out_baseline: false
+  val_period: 0
+  val_at_start: false
+  val_at_end: false
+  seed: 42
+
+loss_fn:
+  reference_policy_kl_penalty: 0.001
+  reference_policy_kl_type: "k3"
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.2
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: /data/runs/ckpt
+  metric_name: null
+  keep_top_k: null
+  save_period: 10
+  save_optimizer: false
+
+policy:
+  model_name: Qwen/Qwen3.5-0.8B
+  max_total_sequence_length: 8192
+  train_global_batch_size: 320     # one optimizer step per GRPO step
+  train_micro_batch_size: 8
+  logprob_batch_size: 8
+  logprob_chunk_size: 512          # 248k vocab: fp32 logits for 8k tokens at once do not fit
+  automodel_cfg:
+    enabled: false                 # dense Qwen3.5 refit to vLLM works only with Megatron in v0.8.0
+  megatron_cfg:
+    enabled: true
+    tensor_model_parallel_size: 1
+    apply_rope_fusion: false
+    activation_checkpointing: true
+    defer_fp32_logits: true
+    optimizer:
+      lr: 1.0e-6
+      min_lr: 1.0e-6
+      weight_decay: 0.01
+    scheduler:
+      lr_decay_style: "constant"
+      lr_warmup_iters: 0
+      lr_warmup_init: 1.0e-6
+  sequence_packing:                # ~4.7x faster steps than one rollout per micro-batch
+    enabled: true
+    train_mb_tokens: 8192          # bins must hold the longest rollout (8192)
+    logprob_mb_tokens: 8192
+  dynamic_batching:
+    enabled: false
+  generation:
+    max_new_tokens: 2048           # per turn; the 8192-token rollout cap is max_total_sequence_length
+    temperature: 1.0
+    vllm_cfg:
+      gpu_memory_utilization: 0.6
+      max_model_len: ${policy.max_total_sequence_length}
+      async_engine: true
+
+data:
+  shuffle: true
+
+env:
+  search:
+    cfg:
+      reward: f1fmt
+      prompt: v1                   # rl/search_core.py PROMPTS
+      thinking: true               # 2609.28765's agent reasons before acting (6.6 searches, 6.4k tokens/rollout)
+      retriever_url: http://127.0.0.1:8100/search
+      judge_url: http://127.0.0.1:8200/judge
+      one_answer_rule: true
+      max_answer_words: 0       # judge runs only: >0 rejects answers longer than max(this, longest gold) words
+      judge_threshold: 0.5
+      max_turns: 10
+      topk: 5
+
+logger:
+  log_dir: /data/runs/logs
+  tensorboard_enabled: true
+  wandb_enabled: false
+  monitor_gpus: true
+
+cluster:
+  gpus_per_node: 4
+  num_nodes: 1

@@ -1,27 +1,64 @@
 # tiny-answer-judge
 
-A ~0.6B answer-equivalence judge used as the reward inside RL training of small QA/search agents, hardened so
-the policy can't game it with hedged or listed answers ("d1, GOLD, or d2"). Started as a NAACL 2027 idea in
-the naacl-27 repo (overnight fine-tuning loop, 2026-10-04).
+Small answer-equivalence judges (0.4B–9B) used as the GRPO reward for a Qwen3.5-0.8B Wikipedia-search agent,
+compared with the F1+format reward of [2609.28765](https://arxiv.org/abs/2609.28765). Everything is trained and
+tested on existing datasets only (Google Answer Equivalence, EVOUNA, PEDANTS, the 7 Search-R1 QA benchmarks).
 
-**Why a small model:** the reward runs inside every GRPO step (40 rollouts/step, thousands of steps) next to the
-policy on one machine.
+## Findings so far
 
-## Status
-- `results.md` — all numbers, verdict, and what's needed to finish. Short version:
-  - Off-the-shelf xVerify-0.5B accepts 86-92% of hedged/listed answers containing the gold (38% of ordinary
-    wrong answers). A Qwen3-0.6B judge trained on Google AE gets 90.7% AE accuracy (BEM: 89.4) but is just as
-    gameable. Adding gaming negatives keeps 90.0% accuracy and drops acceptance to 0-1% (1.1% on a held-out
-    template, 51% on another).
-  - GRPO with a Qwen3-0.6B policy runs at 21.5 s/step, 9 GB peak (Qwen3.5 can't be trained in MLX <20 GB).
-  - **Not run yet:** the RL reward comparison (`run_rl_comparison.sh`, ~5 h).
-- `idea.md`, `PREDICTIONS.md`, `prior_work.md` — idea, pre-registered predictions, competitor check.
+- **Judges.** A LoRA-tuned Qwen3.5-2B judge reaches 92.1% on Google AE test (BEM: 89.4%). AE accuracy is
+  saturated (every fine-tuned judge is at 90.6–92.1%), while EVOUNA separates them (classifiers ~77–81,
+  0.8B LMs ~85–89, 4–9B ~91–92).
+- **Hedging.** Every judge trained on AE accepts 56–94% of hedged answers ("d1, GOLD, or d2"). A one-answer rule
+  (reject answers that list several candidates) brings every judge under 1%, at a cost of 0.3–1.8% of short
+  correct answers.
+- **Reward hacking.** Without a length limit, GRPO hacks small judges: with the 2B judge the policy learns
+  sentence-length answers and held-out EM collapses from ~0.30 to ~0; with Kev-0.8B it learns to answer
+  "Information not available". A 5-word answer cap keeps training stable for all 180 steps.
+- **Downstream.** With the cap, the 0.8B judge reaches 0.348 average EM on the 7 benchmarks vs 0.346 for our
+  F1+format reproduction (0.307 reported). One seed so far; seeds 43–44 are running.
 
-## Files
-- `static_judge_check.py` — xVerify on AE test + gaming variants. `lexical_baselines.py` — EM/F1 on AE.
-- `train_judge.py` / `eval_judge.py` / `judge_common.py` — the tiny judge (LoRA, MLX).
-- `grpo_probe.py` — step-time probe. `grpo_train.py` — minimal on-policy GRPO with em / f1 / f1fmt / judge / xverify rewards and a hacking audit.
-- `_lib/` — memguard (kills a job tree above 20 GB using phys_footprint), MLX memory caps, likelihood helpers.
+Full tables and caveats: [`docs/results.md`](docs/results.md).
 
-## Reproduce
-`./setup.sh`, then e.g. `.venv/bin/python _lib/memguard.py -- .venv/bin/python train_judge.py mlx-community/Qwen3-0.6B-4bit adapters/j06_hl --hard_templates hedge3,list5`, then `./run_rl_comparison.sh`.
+## Layout
+
+| Path | What |
+|---|---|
+| `judges/` | Judge datasets (`data.py`), one interface for LM / encoder / API judges (`backends.py`), training (`train_lm.py`, `train_encoder.py`), evaluation (`evaluate.py`, `summarize.py`), the one-answer rule (`rule.py`), and the AWS lineup runner (`run_lineup.sh`). |
+| `rl/` | Search-agent GRPO on NeMo-RL: task logic and rewards (`search_core.py`), the multi-turn environment (`search_env.py`), the training entry point and config (`run_grpo_search.py`, `grpo_search.yaml`), retriever and judge HTTP servers, the 7-benchmark eval (`eval_search.py`, `eval_ckpt.sh`, `sweep.sh`), the hacking audit (`audit.py`), and box setup / unattended run scripts. |
+| `tests/` | CPU-only unit tests for the judge data, the rule and the search task logic. |
+| `paper/` | Draft for the CHOMPS workshop at EACL 2027 (ACL style). |
+| `docs/` | Results, prior-work check, the original idea and pre-registered predictions. |
+| `legacy/mlx/` | The first prototype on Apple silicon (MLX): xVerify static check, a Qwen3-0.6B LoRA judge and a minimal GRPO loop. Kept for the early numbers in `docs/results.md`; run its scripts from inside that folder. |
+
+## Running it
+
+Tests (no GPU, no dependencies beyond Python 3):
+
+```bash
+python3 -m unittest discover tests
+```
+
+Judges (one GPU box, Deep Learning AMI):
+
+```bash
+bash judges/aws_setup.sh                      # venv + data
+bash judges/run_lineup.sh A                   # Qwen LMs zero-shot and LoRA on AE (B, C: other judge families)
+python3 judges/summarize.py runs/judges       # markdown table of every result file
+```
+
+Search-agent RL (NeMo-RL v0.8.0 container, `nvcr.io/nvidia/nemo-rl:v0.8.0`):
+
+```bash
+bash rl/prep_data.sh s3://<bucket>            # corpus, E5 index (IVF4096-SQ8), test sets, MuSiQue train
+bash rl/box_setup.sh s3://<bucket>            # on each GPU box
+bash rl/launch.sh f1fmt-s42 grpo.seed=42      # F1+format baseline
+bash rl/launch.sh judge08bcap-s42 env.search.cfg.reward=judge env.search.cfg.one_answer_rule=true \
+  env.search.cfg.max_answer_words=5 grpo.seed=42   # judge reward (start rl/judge_server.py first)
+bash rl/sweep.sh judge08bcap-s42 180          # checkpoint sweep, then full eval of the best one
+python3 rl/audit.py /data/runs/judge08bcap-s42 --window 20
+```
+
+`rl/train_box.sh` does all of this unattended on a fresh EC2 box from user data and powers off when done.
+The scripts assume `/data` and `/work` mounts and an S3 bucket; adjust paths for other setups. NeMo-RL itself is
+used unmodified (upstream commit `da067f1`); clone it into `ext/nemo-rl` if you want the source next to the code.

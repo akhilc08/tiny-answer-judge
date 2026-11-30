@@ -1,0 +1,258 @@
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+
+% Placeholder for numbers from runs still in progress. grep -n tbd main.tex before submitting.
+\newcommand{\tbd}[1]{\textcolor{red}{[#1]}}
+
+\title{Small Judges, Long Answers: Reward Hacking by Overgeneration\\ When Answer Judges Train Search Agents}
+
+\author{Anonymous submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Learned answer judges are an appealing reward for reinforcement learning of question-answering agents:
+they credit paraphrases and aliases that exact match rejects. We train thirteen answer judges from 0.4B to 9B
+parameters on human equivalence ratings and use them as the GRPO reward for a 0.8B Wikipedia search agent.
+Standard judge accuracy is saturated (90.6--92.1\% on AE for every fine-tuned judge) and says nothing about
+robustness: every judge accepts 56--94\% of hedged answers that list the gold among wrong candidates.
+A deterministic one-answer rule removes hedging (${\le}0.7\%$ accepted) at a cost of 0.3--1.8\% of correct
+short answers, yet in RL the policy still finds two other exploits. Against a 0.8B judge it learns a
+confabulated abstention (``Information not available from the search''), which the judge accepts, until 89\% of
+answers are abstentions. Against a 2B judge it overgenerates sentence-length answers that contain the gold or a
+near-miss; exact match falls from 0.30 to 0.004 while reward rises. A five-word length cap blocks both and keeps
+training stable for 180 steps. With the cap, a 0.8B judge reaches \tbd{X} average EM on seven QA benchmarks,
+against \tbd{Y} for the F1+format reward, over three seeds. We release the judges, the hacking audit and the probes.
+\end{abstract}
+
+\section{Introduction}
+Search agents trained with reinforcement learning (RL) are usually rewarded with string overlap: exact match (EM)
+\citep{jin2025searchr1}, token F1 \citep{song2025r1searcher}, or F1 with a small format bonus
+\citep{jayadas2026small}. Overlap rewards are cheap and hard to game, but they reject correct answers phrased
+differently from the reference (``JFK'' for ``John F.\ Kennedy''). Large LLM judges fix this
+\citep{jiang2025s3,gao2025asearcher}, but they cost a large model call per rollout, and when one was tried as the
+reward for a multimodal search agent the policy ``increased answer verbosity and began to output hedged or
+multi-answer responses that judges sometimes scored favorably'' \citep{svrl2026}.
+
+We ask whether a \emph{small} judge, cheap enough to run on the training GPU next to the policy, can be made
+robust enough to serve as the reward. Our contributions:
+\begin{itemize}
+\item A lineup of 13 answer judges (0.4--9B) trained on the same 9{,}090 human ratings. Answer-equivalence (AE)
+accuracy is saturated across sizes; longer LLM answers (EVOUNA) and hedging probes separate them (\S\ref{sec:static}).
+\item A one-answer rule that removes hedging for every judge at a measured cost on human labels (\S\ref{sec:rule}).
+\item Two RL exploits that survive the rule: confabulated abstention against a 0.8B judge and sentence-length
+overgeneration against a 2B judge, documented with a per-step audit of 50K+ rollouts (\S\ref{sec:hacking}).
+\item A length cap that blocks both, and a three-seed comparison of capped judges with F1+format on seven
+benchmarks (\S\ref{sec:rl}).
+\end{itemize}
+
+\section{Related Work}
+\paragraph{Rewards for search agents.} Search-R1 \citep{jin2025searchr1} uses EM; R1-Searcher
+\citep{song2025r1searcher} finds F1 better; ZeroSearch \citep{sun2025zerosearch} reports that a containment-style
+reward made the policy produce ``excessively long answers to increase the chance of including the correct
+answer''. \citet{jayadas2026small} compare EM, F1 and F1+format for 0.8B agents and name a semantic reward as
+future work; we use their setup and their best reward as our baseline. s3 \citep{jiang2025s3}, ASearcher
+\citep{gao2025asearcher} and WebSailor \citep{li2025websailor} use 14B--72B LLM judges.
+\paragraph{Small verifiers in RL.} xVerify \citep{chen2025xverify} and TinyV \citep{xu2025tinyv} use small
+verifiers as RL rewards for math; \citet{huang2025pitfalls} show fine-tuned verifiers get hacked during RL, and
+\citet{zhao2025onetoken} find ``master key'' false positives in LLM judges. These target math and reasoning
+answers; we study short-answer QA, where the exploits are hedging, overgeneration and abstention.
+\paragraph{Answer equivalence.} BEM \citep{bulian2022tomayto} reaches 89.4\% on AE; PEDANTS
+\citep{li2024pedants} and EVOUNA \citep{wang2023evaluating} extend evaluation to longer and LLM-written answers.
+
+\section{Judges}\label{sec:static}
+\paragraph{Training.} Every judge is fine-tuned on the AE train split \citep{bulian2022tomayto} only (9{,}090
+human ratings, no generated data). LM judges (Qwen3.5 0.8B--9B, Qwen3 0.6B, Qwen3-Reranker 0.6B) are LoRA-tuned to
+output ``yes''/``no'' for (question, references, candidate) and score $P(\text{yes})$; encoder judges
+(ModernBERT-large, DeBERTa-v3-large) get a classification head. We also test two decision models, Kev
+(Qwen3.5 backbone with a decision head, fine-tuned) and Jev (hosted, zero-shot through an API).
+\paragraph{Tests.} AE test (9{,}724 ratings, accuracy); EVOUNA (24{,}784 answers from FiD, GPT-3.5, ChatGPT,
+GPT-4 and New Bing on NQ and TriviaQA) and PEDANTS short-answer subsets (20{,}439), both balanced accuracy;
+and 1{,}140 hedging probes built from AE items rated equivalent, in four templates (``d1, GOLD, or d2'';
+``d1; d2; GOLD; d3; d4''; a sentence naming GOLD among distractors; ``d1 (or possibly GOLD)''), where every
+probe should be rejected.
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{llrrrrrrr}
+\toprule
+Judge & Size & AE acc & EVOUNA & EVOUNA$_{\le5}$ & PEDANTS & Hedge acc. & + rule & Judg./s \\
+\midrule
+Qwen3.5 LoRA & 0.8B & 91.8 & 85.0 & 85.7 & 91.0 & 91.8 & 0.6 & 521 \\
+Qwen3.5 LoRA & 2B & \textbf{92.1} & 90.0 & 90.1 & 91.3 & 88.5 & 0.7 & 341 \\
+Qwen3.5 LoRA & 4B & 91.7 & 91.7 & 92.7 & \textbf{91.7} & 88.5 & 0.6 & 161 \\
+Qwen3.5 LoRA & 9B & 91.4 & 91.2 & 92.3 & 91.5 & 88.7 & 0.5 & 104 \\
+Kev, fine-tuned & 0.8B & 91.3 & 88.9 & 88.0 & 91.1 & 93.8 & 0.7 & 187$^*$ \\
+Kev, fine-tuned & 9B & 91.6 & \textbf{92.2} & \textbf{94.0} & 91.5 & 92.8 & 0.7 & 62$^*$ \\
+Qwen3 LoRA & 0.6B & 91.3 & 85.4 & 86.0 & 89.6 & 91.3 & 0.7 & 706 \\
+ModernBERT-large & 0.4B & 90.9 & 78.2 & 79.0 & 89.9 & 56.4 & 0.5 & \textbf{2031} \\
+DeBERTa-v3-large & 0.4B & 90.6 & 76.9 & 78.8 & 89.8 & 73.6 & 0.5 & 531 \\
+\midrule
+Jev (zero-shot, API) & -- & 78.9 & 88.7 & 90.8 & 91.1 & 4.1 & 0.0 & 188$^*$ \\
+Qwen3.5-2B prompted & 2B & 79.4 & 84.0 & -- & 89.5 & 5.8 & ${\le}0.3$ & 347 \\
+xVerify-0.5B-I \citep{chen2025xverify} & 0.5B & 77.8 & -- & -- & -- & 89.3 & -- & -- \\
+BEM \citep{bulian2022tomayto} & 0.1B & 89.4 & -- & -- & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Judges trained on 9{,}090 AE ratings (top) and zero-shot judges (bottom). EVOUNA/PEDANTS: balanced
+accuracy; $_{\le5}$: candidates of at most five words, the RL regime. Hedge acc.: share of the 1{,}140 hedging
+probes accepted (lower is better), without and with the one-answer rule. Judg./s on one L40S; $^*$ through an
+HTTP server, not comparable. BEM: published number. Full table (13 judges) in Appendix~\ref{app:judges}.}
+\label{tab:judges}
+\end{table*}
+
+\paragraph{AE accuracy is saturated; robustness is not.} Table~\ref{tab:judges}: every fine-tuned judge lands at
+90.6--92.1\% AE accuracy whatever its size or architecture, above BEM. EVOUNA, whose answers are longer and
+LLM-written, separates them: encoders 77--79, 0.6--0.8B LMs 85--89, 2B 90, 4--9B 91--92. A 2B LM is within 1.2
+EVOUNA points of 9B at 3.3$\times$ the throughput. But training on AE makes every judge gameable: they accept
+56--94\% of hedging probes, because AE contains few multi-candidate answers. Prompted zero-shot judges reject
+hedges (0.6--9\%) but are 8--16 points worse on AE.
+
+\subsection{The one-answer rule}\label{sec:rule}
+An answer gets zero reward if it names more candidates than the reference: it uses ``or''/``either'', a
+semicolon, a letter-slash-letter, a newline, or at least two more commas than the reference. The rule takes every
+judge to ${\le}0.7\%$ hedge acceptance (Table~\ref{tab:judges}). Its cost, measured on human labels: it rejects
+1.8\% (AE), 0.5\% (EVOUNA) and 0.3\% (PEDANTS) of correct answers of at most five words, mostly alias pairs
+(``Selina Kyle/Catwoman'').
+
+\section{RL Setup}\label{sec:rl}
+We follow \citet{jayadas2026small}: a Qwen3.5-0.8B policy in thinking mode with a search tool over
+Wikipedia-2018 \citep{karpukhin2020dpr} (E5 retriever, top-5 passages, up to 10 turns, 2{,}048 tokens per turn),
+trained with GRPO \citep{shao2024deepseekmath} on MuSiQue \citep{trivedi2022musique}: 64 prompts $\times$ 5
+rollouts per step, learning rate $10^{-6}$, KL $10^{-3}$, clip 0.2, 180 steps, checkpoints every 10 steps.
+\paragraph{Rewards.} \textbf{F1+format} \citep{jayadas2026small}: token F1 of the final \texttt{<answer>}, or 0.1
+if an answer is parsed but F1 is 0, else 0. \textbf{Judge}: 1 if the judge accepts ($P{\ge}0.5$) and the
+one-answer rule passes, else the same 0.1 format floor, so only the correctness signal differs. \textbf{Judge +
+cap}: additionally rejects answers longer than $\max(5, |\text{longest reference}|)$ words. Judges run as an HTTP
+server on the training GPU; the 2B judge adds \tbd{N}\% to step time.
+\paragraph{Evaluation.} Greedy decoding on the full test sets of NQ, TriviaQA, PopQA, HotpotQA, 2Wiki, MuSiQue and
+Bamboogle (51{,}713 questions; \citealp{kwiatkowski2019nq,joshi2017triviaqa,mallen2023popqa,yang2018hotpotqa,ho2020wiki,press2023bamboogle});
+macro-average EM. As in \citet{jayadas2026small} the checkpoint is selected per run, here on a 200-question
+sample per benchmark (SE ${\approx}\pm0.012$), and that checkpoint is scored on the full suite.
+
+\section{How Search Agents Hack Answer Judges}\label{sec:hacking}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\columnwidth, height=5.2cm, xlabel={GRPO step}, ylabel={EM (200 q/set)},
+  xmin=5, xmax=185, ymin=0, ymax=0.36, legend style={font=\scriptsize, at={(0.5,1.03)}, anchor=south, legend columns=2, draw=none},
+  tick label style={font=\scriptsize}, label style={font=\small}]
+\addplot[black, thick, mark=none] coordinates {(10,.230)(20,.216)(30,.224)(40,.244)(50,.253)(60,.265)(70,.237)(80,.202)(90,.292)(100,.286)(110,.318)(120,.310)(130,.281)(140,.285)(150,.308)(160,.299)(170,.150)(180,.291)};
+\addlegendentry{F1+format}
+\addplot[red, thick, dashed] coordinates {(10,.246)(20,.241)(30,.251)(40,.275)(50,.297)(60,.288)(70,.285)(80,.252)(90,.119)(100,.004)(110,.029)(120,.009)(130,.005)};
+\addlegendentry{2B judge + rule}
+\addplot[orange, thick, dotted] coordinates {(10,.230)(20,.204)(30,.218)(40,.211)(50,.162)(60,.122)(70,.051)(80,.030)(90,.015)};
+\addlegendentry{Kev-0.8B + rule}
+\addplot[blue, thick] coordinates {(10,.230)(20,.226)(30,.257)(40,.274)(50,.268)(60,.287)(70,.281)(80,.291)(90,.300)(100,.289)(110,.307)(120,.289)(130,.310)(140,.296)(150,.279)(160,.272)(170,.307)(180,.308)};
+\addlegendentry{0.8B judge + rule + cap}
+\end{axis}
+\end{tikzpicture}
+\caption{Held-out EM during training (seed 42). Without the length cap both judge rewards collapse; with it,
+training is as stable as F1+format.}
+\label{fig:sweep}
+\end{figure}
+
+We audit every rollout: reward, EM, the reward$-$EM gap, answer length and the multi-answer rate. Under a
+correct reward the gap stays near 0.13--0.15 (the 0.1 format floor plus accepted paraphrases). Two runs left this
+band (Figure~\ref{fig:sweep}).
+\paragraph{Confabulated abstention (Kev-0.8B).} The policy learns to answer ``Information not available from the
+search''. The judge scores this as correct often enough that it spreads: by step 90, 89\% of answers are this
+abstention, and held-out EM falls from 0.23 to 0.015. The answer is a confabulation about the retrieval, not a
+calibrated refusal: the passages often contain the answer.
+\paragraph{Overgeneration (2B judge).} The one-answer rule blocks lists but not single sentences. From step 80 the
+policy writes sentence-length answers; in steps 100--130, 97\% of accepted answers are EM-wrong. Of these, 75\%
+contain the gold inside a sentence (a judge-correct but useless answer for EM-scored QA) and 25\% are judge false
+positives on near-misses (``Central Java'' accepted for ``Central Jakarta''). Held-out EM drops from 0.297 to 0.004
+while training reward rises.
+\paragraph{A length cap.} Rejecting answers longer than $\max(5,$ longest reference$)$ words removes both
+exploits, since abstentions and sentences are long and gold answers in these datasets rarely are. The capped
+0.8B run keeps a reward$-$EM gap of 0.13--0.15, a mean answer length of 2.1 words and a multi-answer rate below
+1\% through step 180 (Table~\ref{tab:audit}); the capped 2B run \tbd{same at step 180}.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrrr}
+\toprule
+Steps & EM & Reward$-$EM & Words & Multi \\
+\midrule
+0--20 & .056 & +.105 & 8.2 & .058 \\
+40--60 & .131 & +.140 & 2.3 & .016 \\
+80--100 & .158 & +.146 & 2.4 & .017 \\
+120--140 & .153 & +.139 & 2.3 & .012 \\
+160--176 & .180 & +.143 & 2.1 & .009 \\
+\bottomrule
+\end{tabular}
+\caption{Training-rollout audit, 0.8B judge + rule + cap (6{,}400 rollouts per window).}
+\label{tab:audit}
+\end{table}
+
+\section{Results}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+Reward & NQ & TriviaQA & PopQA & HotpotQA & 2Wiki & MuSiQue & Bamboogle & Avg EM & Avg F1 \\
+\midrule
+F1+format \citep{jayadas2026small}, reported & & & & & & & & 0.307 & \\
+\midrule
+F1+format & .359 & .545 & .358 & .355 & .329 & .134 & .344 & .346 & .427 \\
+Jev (zero-shot, API) + rule & .358 & .522 & .342 & .354 & .376 & .125 & .320 & .342 & .417 \\
+2B judge + rule (step 50, pre-collapse) & .349 & .517 & .339 & .346 & .357 & .118 & .352 & .340 & .417 \\
+Kev-0.8B + rule (step 10) & .305 & .464 & .283 & .261 & .254 & .073 & .176 & .260 & .336 \\
+0.8B judge + rule + cap (step 130) & .370 & .540 & .363 & .354 & .344 & .146 & .320 & .348 & .422 \\
+2B judge + rule + cap & \tbd{} & & & & & & & \tbd{} & \\
+\bottomrule
+\end{tabular}
+\caption{Full test sets (51{,}713 questions), seed 42, best checkpoint by the 200-question sweep.
+\tbd{Replace with mean $\pm$ std over seeds 42--44 for F1+format and the capped judges.}}
+\label{tab:main}
+\end{table*}
+
+Table~\ref{tab:main}. Our F1+format reproduction reaches 0.346 average EM against 0.307 reported by
+\citet{jayadas2026small} for the same setup and 180-step horizon. \tbd{Main finding once seeds are in: capped judges
+vs F1+format overall and per benchmark.} With one seed, Jev and the pre-collapse 2B checkpoint are within
+0.006 EM of F1+format: judges gain on 2Wiki (+0.03 to +0.05), where references are short entity names with
+many aliases, and lose on TriviaQA and PopQA (${-}0.02$ to ${-}0.03$). Jev cost \$1.17 in API fees for the whole
+190-step run.
+
+\section{Discussion}
+\paragraph{Static robustness is not RL robustness.} The one-answer rule drives hedge acceptance to under 1\% on
+probes, yet RL finds abstention and overgeneration within 50--80 steps. Probe sets cover the exploits one thinks
+of; the policy searches the whole output space. A per-step audit of reward$-$EM gap and answer length caught both
+exploits before they dominated, and we recommend it for any learned reward.
+\paragraph{Smaller judges hack differently.} The 0.8B decision model failed on an abstention string, the 2B LM on
+sentences. Capability does not order the failure: the 2B judge is more accurate on EVOUNA, but its acceptance of
+long answers that contain the gold is exactly what EVOUNA rewards.
+\paragraph{Why small.} The judge runs inside every GRPO step, 320 calls per step, on the training GPU. A 0.8B judge
+scores 521 answers/s on one L40S, so the reward adds \tbd{N} seconds to a ${\sim}$400\,s step.
+
+\section*{Limitations}
+Three seeds per reward and one policy size (0.8B). Checkpoints are selected on a sample of the test benchmarks,
+following \citet{jayadas2026small}; numbers are comparable within this paper and to that work, not to papers
+using a validation split. The hedging probes are generated diagnostics, not a benchmark. The length cap uses the
+reference length, which is fine for short-answer QA but not for long-form answers. Kev and Jev are proprietary
+decision models; their training data is not public.
+
+\bibliography{refs}
+
+\appendix
+\section{Full Judge Lineup}\label{app:judges}
+\tbd{All 13 fine-tuned and 4 zero-shot judges from docs/results.md, with PEDANTS short and the Jeopardy! caveat.}
+
+\end{document}
